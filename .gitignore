@@ -1,0 +1,7 @@
+*.xcworkspace
+*.xcodeproj
+build/
+DerivedData/
+Sources/Assets.xcassets/AppIcon.appiconset/icon-*.png
+icon-concept/
+.DS_Store
