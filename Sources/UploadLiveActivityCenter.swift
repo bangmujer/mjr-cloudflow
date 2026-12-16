@@ -23,7 +23,7 @@ final class UploadLiveActivityCenter {
     }
 
     func start(id: UUID, fileName: String, uploaded: Int64, total: Int64, segmentIndex: Int, segmentCount: Int, speed: Double, stateText: String) {
-        guard #available(iOS 16.1, *) else { return }
+        guard #available(iOS 16.2, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let attributes = UploadActivityAttributes(uploadID: id)
         let state = makeState(fileName: fileName, uploaded: uploaded, total: total, segmentIndex: segmentIndex, segmentCount: segmentCount, speed: speed, stateText: stateText)
@@ -37,7 +37,7 @@ final class UploadLiveActivityCenter {
     }
 
     func update(fileName: String, uploaded: Int64, total: Int64, segmentIndex: Int, segmentCount: Int, speed: Double, stateText: String) {
-        guard #available(iOS 16.1, *) else { return }
+        guard #available(iOS 16.2, *) else { return }
         // Throttle: ActivityKit membatasi frekuensi update.
         guard Date().timeIntervalSince(lastUpdate) >= 1.0 else { return }
         lastUpdate = Date()
@@ -50,7 +50,7 @@ final class UploadLiveActivityCenter {
     }
 
     func end(fileName: String, uploaded: Int64, total: Int64, segmentIndex: Int, segmentCount: Int, speed: Double, stateText: String) {
-        guard #available(iOS 16.1, *) else { return }
+        guard #available(iOS 16.2, *) else { return }
         let state = makeState(fileName: fileName, uploaded: uploaded, total: total, segmentIndex: segmentIndex, segmentCount: segmentCount, speed: 0, stateText: stateText)
         Task {
             for activity in Activity<UploadActivityAttributes>.activities {

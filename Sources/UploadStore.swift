@@ -159,14 +159,14 @@ final class UploadStore: ObservableObject {
             if size == 0 {
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                    let num = attrs[.size] as? NSNumber, num.int64Value > 0 {
-                    let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                    let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
                     select(name: name, size: num.int64Value, bookmark: bookmark, url: url)
                     return
                 }
                 log("File kosong atau ukurannya tidak terbaca: \(name)")
                 return
             }
-            let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
             select(name: name, size: size, bookmark: bookmark, url: url)
         } catch {
             log("Gagal membaca file: \(error.localizedDescription)")
@@ -408,7 +408,7 @@ final class UploadStore: ObservableObject {
 
     private func resolveSource(_ selected: SelectedFile) throws -> URL {
         var stale = false
-        let url = try URL(resolvingBookmarkData: selected.bookmarkData, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
+        let url = try URL(resolvingBookmarkData: selected.bookmarkData, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
         if stale { throw UploadError.bookmarkStale }
         return url
     }
