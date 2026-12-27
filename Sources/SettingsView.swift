@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SettingsView: View {
+    var embedded: Bool = false
+
     @EnvironmentObject private var auth: DriveAuth
     @EnvironmentObject private var store: UploadStore
     @Environment(\.dismiss) private var dismiss
@@ -113,8 +115,10 @@ struct SettingsView: View {
             }
             .navigationTitle("Pengaturan")
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Selesai") { dismiss() }
+                if !embedded {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Selesai") { dismiss() }
+                    }
                 }
             }
         }

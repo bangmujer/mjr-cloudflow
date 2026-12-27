@@ -152,3 +152,23 @@ recording speed, memory behaviour, and resume behaviour here.
 - `docs/SECURITY_DESIGN.md`
 - `docs/UI_UX_DESIGN.md`
 - `docs/DEVELOPMENT_STATUS.md` (this file)
+
+## 9. Build verification (2026-12-16)
+
+- Repository renamed to `bangmujer/mjr-cloudflow` (public).
+- Code + docs pushed: commit `54c9f46` (24 files; workflow file
+  added separately via web editor, commit `b49ef10`, because the
+  GitHub App cannot push workflow files).
+- Run #1 failed: `ModuleNotFoundError: No module named 'PIL'`
+  (icon script). Fixed with a stdlib-only PNG renderer
+  (commit `05e41ec`).
+- Run #2 failed compile: ActivityKit APIs require iOS 16.2+
+  guards; `.withSecurityScope` bookmark option is macOS-only.
+  Fixed (commit `05cab72`).
+- Run #3 **success**: unsigned IPA published to releases
+  `v1.0.0` and `latest`, 209,476 bytes, byte-identical
+  (sha256 `9218cd646fa805012b0d05b1d87c6533a2b017d49bb70bdbeeefe4f77ddf5297`).
+- Still unverified: install, login, and any real upload on
+  device. Green build is not proof of function.
+- Provider scope confirmed by user: Drive + MEGA + OneDrive
+  uploads required; this build is Drive-only.
