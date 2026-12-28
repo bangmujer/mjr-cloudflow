@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.0] — 2026-12-28
+
+- Antrean upload: pilih banyak file sekaligus (semua tipe,
+  `[.data, .package]` — `.item` membuat zip/ipa abu-abu) atau folder
+  beserta isinya rekursif (struktur + folder kosong dibuat ulang di
+  Drive, symlink/file tersembunyi dilewati).
+- Maksimal 3 file berbeda bersamaan; segmen per file tetap berurutan
+  (Drive tidak mendukung paralel satu file — konfirmasi Gemini).
+  Chunk 8–32 MB kelipatan 256 KB.
+- Retry per file + Retry Semua Gagal: sesi hidup dilanjutkan dari
+  byte terkonfirmasi, sesi kedaluwarsa dibuka ulang; backoff
+  eksponensial + jitter maks 60 detik, 7 percobaan per chunk.
+- Antrean persisten antar peluncuran (resume setelah app ditutup).
+- Login Google terbukti di perangkat (v1.1.4, status Terhubung);
+  upload file/folder belum diuji di perangkat.
+
 ## [1.1.1] — 2026-12-28
 
 - Login Google satu tap: OAuth Client ID iOS bawaan ditanam

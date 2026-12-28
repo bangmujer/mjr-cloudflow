@@ -14,6 +14,7 @@ struct ContentView: View {
     @EnvironmentObject private var store: UploadStore
     @State private var selectedTab = 0
     @State private var showPicker = false
+    @State private var showFolderPicker = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -34,14 +35,23 @@ struct ContentView: View {
                 .tabItem { Label("Pengaturan", systemImage: "gearshape") }
                 .tag(4)
         }
-        // .data = semua file (zip, ipa, mkv, ekstensi tak dikenal).
-        // .item membuat file abu-abu/tidak bisa dipilih di picker.
-        .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+        // .data + .package = semua file (zip, ipa, mkv, ekstensi tak
+        // dikenal, bundle). .item membuat file abu-abu di picker
+        // (dikonfirmasi Gemini 2026-12-28).
+        .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data, .package], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first { store.handlePicked(url: url) }
+                store.handlePickedFiles(urls: urls)
             case .failure(let error):
                 store.log("Picker gagal: \(error.localizedDescription)")
+            }
+        }
+        .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first { store.handlePickedFolder(url: url) }
+            case .failure(let error):
+                store.log("Picker folder gagal: \(error.localizedDescription)")
             }
         }
     }
@@ -76,7 +86,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("v1.1.5")
+            Text("v1.2.0")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -119,7 +129,7 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Image(systemName: store.isUploading ? "arrow.up.circle.fill" : "pause.circle.fill")
                         .foregroundStyle(store.isUploading ? Color.blue : Color.orange)
-                    Text(store.selected?.name ?? "File")
+                    Text(store.queueTitle ?? "File")
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -241,29 +251,37 @@ struct ContentView: View {
 
     private var fileCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("File")
+            Text("File / Folder")
                 .font(.subheadline.bold())
-            if let file = store.selected {
-                Text(file.name)
+            if store.queue.isEmpty {
+                Text("Belum ada pilihan. Pilih file (semua tipe, boleh banyak) atau folder beserta isinya — struktur folder dibuat ulang di Drive.")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(store.queueTitle ?? "\(store.queue.count) file")
+                    .font(.callout.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text("\(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)) · \(file.mimeType)")
+                Text("\(store.doneCount)/\(store.queue.count) selesai · total \(ByteCountFormatter.string(fromByteCount: store.totalBytes, countStyle: .file))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-            } else {
-                Text("Belum ada file. Pilih file besar dari Files — 6 GB didukung, dibaca per chunk tanpa dimuat ke memori.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                queueList
             }
-            Button("Pilih File…") { showPicker = true }
-                .buttonStyle(.bordered)
-            TextField("Nama di Drive", text: $store.driveName)
-                .textFieldStyle(.roundedBorder)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-            TextField("ID Folder Drive (opsional)", text: $store.folderID)
+            HStack(spacing: 10) {
+                Button("Pilih File…") { showPicker = true }
+                    .buttonStyle(.bordered)
+                Button("Pilih Folder…") { showFolderPicker = true }
+                    .buttonStyle(.bordered)
+            }
+            .disabled(store.isUploading)
+            if store.queue.count == 1 {
+                TextField("Nama di Drive", text: $store.driveName)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
+            TextField("ID Folder Drive tujuan (opsional)", text: $store.folderID)
                 .textFieldStyle(.roundedBorder)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
@@ -272,6 +290,71 @@ struct ContentView: View {
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var queueList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(store.queue.prefix(50)) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: queueIcon(item.state))
+                        .foregroundStyle(queueColor(item.state))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.relativePath.isEmpty ? item.name : item.relativePath)
+                            .font(.footnote)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(queueDetail(item))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                    if item.state == .failed {
+                        Button("Retry") { store.retryItem(id: item.id) }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.bordered)
+                    } else if item.state == .uploading {
+                        Text("\(Int(item.progress * 100))%")
+                            .font(.footnote.bold())
+                            .monospacedDigit()
+                    }
+                }
+            }
+            if store.queue.count > 50 {
+                Text("+\(store.queue.count - 50) file lain di antrean")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func queueIcon(_ state: QueueItemState) -> String {
+        switch state {
+        case .queued: return "clock"
+        case .uploading: return "arrow.up.circle.fill"
+        case .done: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func queueColor(_ state: QueueItemState) -> Color {
+        switch state {
+        case .queued: return .secondary
+        case .uploading: return .blue
+        case .done: return .green
+        case .failed: return .red
+        }
+    }
+
+    private func queueDetail(_ item: QueueItem) -> String {
+        let size = ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
+        switch item.state {
+        case .queued: return "Menunggu · \(size)"
+        case .uploading: return "Mengunggah \(ByteCountFormatter.string(fromByteCount: item.uploadedBytes, countStyle: .file)) / \(size)"
+        case .done: return "Selesai · \(size)"
+        case .failed: return "Gagal: \(item.lastError ?? "tidak diketahui")"
+        }
     }
 
     private var segmentCard: some View {
@@ -350,7 +433,7 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
             .monospacedDigit()
             if store.state == .uploading {
-                Text("Segmen \(store.currentSegmentIndex + 1)/\(store.segmentCount) · berjalan \(store.elapsedSeconds) dtk · layar dijaga menyala. Google Drive mengunggah segmen secara berurutan.")
+                Text("\(store.doneCount)/\(store.queue.count) file · berjalan \(store.elapsedSeconds) dtk · layar dijaga menyala. Maksimal 3 file bersamaan; segmen per file berurutan (Drive tidak mendukung paralel satu file).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -363,7 +446,7 @@ struct ContentView: View {
 
     private var statusText: String {
         switch store.state {
-        case .idle: return store.selected == nil ? "Siap" : "Siap di-upload"
+        case .idle: return store.queue.isEmpty ? "Siap" : "Siap di-upload"
         case .uploading: return "Mengunggah…"
         case .paused: return "Jeda"
         case .done: return "Selesai"
@@ -377,7 +460,7 @@ struct ContentView: View {
                 store.startUpload()
             }
             .buttonStyle(.borderedProminent)
-            .disabled(store.selected == nil || store.isUploading || !auth.isSignedIn)
+            .disabled(store.queue.isEmpty || store.isUploading || !auth.isSignedIn)
             if store.isUploading {
                 Button("Jeda") { store.pauseUpload() }
                     .buttonStyle(.bordered)
@@ -386,6 +469,10 @@ struct ContentView: View {
                 Button("Batal") { store.cancelUpload() }
                     .buttonStyle(.bordered)
                     .tint(.red)
+            }
+            if store.hasFailed && !store.isUploading {
+                Button("Retry Gagal (\(store.failedCount))") { store.retryFailed() }
+                    .buttonStyle(.bordered)
             }
             Spacer()
         }

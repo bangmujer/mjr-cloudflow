@@ -44,8 +44,8 @@ targets:
       base:
         PRODUCT_NAME: "MJR CloudFlow"
         PRODUCT_BUNDLE_IDENTIFIER: com.bangmujer.mjrcloudflow
-        MARKETING_VERSION: "1.1.5"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
@@ -70,8 +70,8 @@ targets:
       base:
         PRODUCT_NAME: "MJRCloudFlowLiveActivity"
         PRODUCT_BUNDLE_IDENTIFIER: com.bangmujer.mjrcloudflow.liveactivity
-        MARKETING_VERSION: "1.1.5"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "16.1"

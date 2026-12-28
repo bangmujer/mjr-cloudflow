@@ -27,16 +27,43 @@ enum UploadState: Equatable {
     case failed(String)
 }
 
-private struct Checkpoint: Codable {
-    var fileName: String
-    var totalBytes: Int64
-    var uploadedBytes: Int64
-    var sessionURI: String
-    var segmentCount: Int
-    var driveName: String
-    var folderID: String
-    var bookmarkData: Data
+enum QueueItemState: String, Codable {
+    case queued
+    case uploading
+    case done
+    case failed
+}
+
+struct QueueItem: Identifiable, Codable {
+    var id: UUID = UUID()
+    var name: String
+    var size: Int64
     var mimeType: String
+    /// Path relatif terhadap folder akar pilihan ("" untuk file lepas,
+    /// "sub/dir/file.bin" untuk isi folder).
+    var relativePath: String
+    /// Bookmark file itu sendiri (file lepas) — kosong untuk isi folder,
+    /// yang diakses lewat bookmark folder akar + relativePath.
+    var bookmarkData: Data?
+    var state: QueueItemState = .queued
+    var uploadedBytes: Int64 = 0
+    var sessionURI: String?
+    var driveFileID: String?
+    var lastError: String?
+    var retryCount: Int = 0
+
+    var progress: Double {
+        guard size > 0 else { return state == .done ? 1 : 0 }
+        return min(1, Double(uploadedBytes) / Double(size))
+    }
+}
+
+private struct PersistedQueue: Codable {
+    var items: [QueueItem]
+    var rootBookmarkData: Data?
+    var rootName: String?
+    var folderIDs: [String: String]
+    var folderID: String
 }
 
 enum UploadError: LocalizedError {
@@ -61,22 +88,21 @@ enum UploadError: LocalizedError {
 
 // MARK: - Store / engine
 
-/// Mesin upload Drive: SATU sesi resumable, chunk SEQUENTIAL.
+/// Mesin upload Drive: antrean file, maksimal 3 file BERSAMAAN, chunk
+/// per file SEQUENTIAL.
 ///
-/// Fakta API yang menentukan desain ini (Google Drive API, "Upload file
-/// data"): chunk dikirim berurutan dengan `Content-Range`, server
-/// menjawab 308 + header `Range` untuk byte yang sudah diterima, dan
-/// chunk perantara HARUS kelipatan 256 KB. Tidak ada compose / multipart
-/// paralel seperti S3 — 60 PUT paralel ke satu sesi yang sama akan
-/// ditolak / tidak terkonfirmasi, jadi "60 segmen" di sini berarti
-/// 60 chunk berurutan yang bisa dijeda dan dilanjutkan per chunk, bukan
-/// 60 koneksi bersamaan. Kecepatan datang dari chunk besar, resume
-/// per chunk, dan sesi foreground (bukan dari paralelisme semu).
+/// Fakta API (Google Drive API + konfirmasi Gemini 2026-12-28): satu
+/// file tidak bisa di-upload paralel multi-koneksi — tidak ada
+/// multipart ala S3, PUT paralel ke satu sesi resumable ditolak.
+/// Yang bisa paralel adalah file BERBEDA. Chunk perantara kelipatan
+/// 256 KB, server menjawab 308 + Range. File gagal bisa di-retry
+/// sendiri: sesi yang masih hidup dilanjutkan dari byte terkonfirmasi,
+/// sesi kedaluwarsa (404) dibuka ulang.
 @MainActor
 final class UploadStore: ObservableObject {
-    @Published var selected: SelectedFile?
+    @Published var queue: [QueueItem] = []
+    @Published var queueTitle: String?
     @Published var state: UploadState = .idle
-    @Published var uploadedBytes: Int64 = 0
     @Published var segmentCount: Int = 60 {
         didSet { UserDefaults.standard.set(segmentCount, forKey: "mjrcloudflow.segmentCount") }
     }
@@ -89,33 +115,64 @@ final class UploadStore: ObservableObject {
     @Published var keepScreenOn = true
     @Published var liveActivityEnabled = true
 
+    /// File berbeda yang di-upload bersamaan (rekomendasi Gemini: 3).
+    let maxConcurrentFiles = 3
+
     private let auth: DriveAuth
     private var uploadTask: Task<Void, Never>?
-    private var sessionURI: URL?
-    private var accessingURL: URL?
+    private var rootBookmarkData: Data?
+    private var rootName: String?
+    private var folderIDs: [String: String] = [:]
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var startedAt: Date?
     private var liveActivityID: UUID?
+    private var lastSpeedSample: (date: Date, bytes: Int64)?
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 4
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 3600
+        return URLSession(configuration: config)
+    }()
 
     var isUploading: Bool { state == .uploading }
-    var hasCheckpoint: Bool { sessionURI != nil && uploadedBytes > 0 && uploadedBytes < totalBytes }
+    var hasCheckpoint: Bool { queue.contains { $0.sessionURI != nil && $0.state != .done } }
+    var hasFailed: Bool { queue.contains { $0.state == .failed } }
+    var failedCount: Int { queue.filter { $0.state == .failed }.count }
+    var doneCount: Int { queue.filter { $0.state == .done }.count }
 
-    var totalBytes: Int64 { selected?.size ?? 0 }
+    var selected: SelectedFile? {
+        guard let first = queue.first else { return nil }
+        return SelectedFile(name: first.name, size: first.size, mimeType: first.mimeType, bookmarkData: first.bookmarkData ?? Data())
+    }
+
+    var totalBytes: Int64 { queue.reduce(0) { $0 + $1.size } }
+    var uploadedBytes: Int64 { queue.reduce(0) { $0 + min($1.uploadedBytes, $1.size) } }
 
     var chunkSize: Int64 {
         guard totalBytes > 0 else { return 0 }
-        let raw = (totalBytes + Int64(segmentCount) - 1) / Int64(segmentCount)
+        return Self.chunkSize(forFileSize: totalBytes, segments: segmentCount)
+    }
+
+    static func chunkSize(forFileSize size: Int64, segments: Int) -> Int64 {
+        guard size > 0 else { return 0 }
         let unit: Int64 = 262_144
+        let bySegments = (size + Int64(max(1, segments)) - 1) / Int64(max(1, segments))
+        let floor: Int64 = 8 * 1_048_576
+        let cap: Int64 = 32 * 1_048_576
+        let raw = min(cap, max(floor, bySegments))
         return ((raw + unit - 1) / unit) * unit
     }
 
     var currentSegmentIndex: Int {
-        guard chunkSize > 0, totalBytes > 0 else { return 0 }
-        return min(Int(uploadedBytes / chunkSize), segmentCount - 1)
+        guard totalBytes > 0 else { return 0 }
+        return min(Int(progress * Double(segmentCount)), segmentCount - 1)
     }
 
     var progress: Double {
-        guard totalBytes > 0 else { return 0 }
+        guard totalBytes > 0 else { return queue.isEmpty ? 0 : (doneCount == queue.count ? 1 : 0) }
         return min(1, Double(uploadedBytes) / Double(totalBytes))
     }
 
@@ -130,7 +187,7 @@ final class UploadStore: ObservableObject {
         if saved >= 1, saved <= 60 { segmentCount = saved }
         keepScreenOn = UserDefaults.standard.object(forKey: "mjrcloudflow.keepScreenOn") as? Bool ?? true
         liveActivityEnabled = UserDefaults.standard.object(forKey: "mjrcloudflow.liveActivity") as? Bool ?? true
-        restoreCheckpoint()
+        restoreQueue()
     }
 
     // MARK: Log
@@ -138,7 +195,7 @@ final class UploadStore: ObservableObject {
     func log(_ message: String) {
         let time = Self.timeFormatter.string(from: Date())
         logLines.append("[\(time)] \(message)")
-        if logLines.count > 40 { logLines.removeFirst(logLines.count - 40) }
+        if logLines.count > 60 { logLines.removeFirst(logLines.count - 60) }
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -147,44 +204,109 @@ final class UploadStore: ObservableObject {
         return f
     }()
 
-    // MARK: File picking
+    // MARK: File / folder picking
 
     func handlePicked(url: URL) {
+        handlePickedFiles(urls: [url])
+    }
+
+    func handlePickedFiles(urls: [URL]) {
+        var items: [QueueItem] = []
+        for url in urls {
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let values = try url.resourceValues(forKeys: [.nameKey, .fileSizeKey, .isDirectoryKey])
+                if values.isDirectory == true {
+                    log("Folder dilewati di picker file: \(url.lastPathComponent). Pakai tombol Pilih Folder.")
+                    continue
+                }
+                let name = values.name ?? url.lastPathComponent
+                var size = Int64(values.fileSize ?? 0)
+                if size == 0, let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let num = attrs[.size] as? NSNumber {
+                    size = num.int64Value
+                }
+                let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+                items.append(QueueItem(name: name, size: size, mimeType: Self.mimeType(for: url),
+                                       relativePath: "", bookmarkData: bookmark))
+            } catch {
+                log("Gagal membaca \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        guard !items.isEmpty else { return }
+        queue = items
+        rootBookmarkData = nil
+        rootName = nil
+        folderIDs = [:]
+        queueTitle = items.count == 1 ? items[0].name : "\(items.count) file"
+        driveName = items.count == 1 ? items[0].name : ""
+        resetRunState()
+        log("Dipilih: \(queueTitle ?? "") · total \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))")
+        persistQueue()
+    }
+
+    func handlePickedFolder(url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
-            let values = try url.resourceValues(forKeys: [.nameKey, .fileSizeKey])
-            let name = values.name ?? url.lastPathComponent
-            let size = Int64(values.fileSize ?? 0)
-            if size == 0 {
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                   let num = attrs[.size] as? NSNumber, num.int64Value > 0 {
-                    let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-                    select(name: name, size: num.int64Value, bookmark: bookmark, url: url)
-                    return
-                }
-                log("File kosong atau ukurannya tidak terbaca: \(name)")
+            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let root = url.standardizedFileURL
+            var items: [QueueItem] = []
+            var dirs: [String] = []
+            let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isHiddenKey, .nameKey]
+            guard let enumerator = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles],
+                errorHandler: { _, _ in true })
+            else {
+                log("Folder tidak bisa dibaca.")
                 return
             }
-            let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-            select(name: name, size: size, bookmark: bookmark, url: url)
+            for case let fileURL as URL in enumerator {
+                guard let values = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
+                if values.isHidden == true { continue }
+                if values.isSymbolicLink == true {
+                    if values.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
+                let full = fileURL.standardizedFileURL.path
+                guard full.hasPrefix(root.path) else { continue }
+                let rel = String(full.dropFirst(root.path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if rel.isEmpty { continue }
+                if values.isDirectory == true {
+                    dirs.append(rel)
+                } else {
+                    items.append(QueueItem(
+                        name: values.name ?? fileURL.lastPathComponent,
+                        size: Int64(values.fileSize ?? 0),
+                        mimeType: Self.mimeType(for: fileURL),
+                        relativePath: rel, bookmarkData: nil))
+                }
+            }
+            items.sort { $0.relativePath < $1.relativePath }
+            queue = items
+            rootBookmarkData = bookmark
+            rootName = root.lastPathComponent
+            folderIDs = [:]
+            for dir in dirs { folderIDs[dir] = "" }
+            queueTitle = "\(root.lastPathComponent) · \(items.count) file"
+            driveName = ""
+            resetRunState()
+            log("Folder dipilih: \(root.lastPathComponent) · \(items.count) file · \(dirs.count) subfolder · total \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))")
+            if items.isEmpty { log("Folder kosong — struktur foldernya tetap dibuat di Drive saat Upload.") }
+            persistQueue()
         } catch {
-            log("Gagal membaca file: \(error.localizedDescription)")
+            log("Gagal membaca folder: \(error.localizedDescription)")
         }
     }
 
-    private func select(name: String, size: Int64, bookmark: Data, url: URL) {
-        selected = SelectedFile(name: name, size: size, mimeType: Self.mimeType(for: url), bookmarkData: bookmark)
-        driveName = name
-        uploadedBytes = 0
-        sessionURI = nil
+    private func resetRunState() {
         completedFile = nil
         speedBytesPerSec = 0
         elapsedSeconds = 0
         state = .idle
-        deleteCheckpointFile()
-        log("File dipilih: \(name) (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))")
-        log("Segmen: \(segmentCount) · ukuran chunk ±\(ByteCountFormatter.string(fromByteCount: chunkSize, countStyle: .file))")
+        lastSpeedSample = nil
     }
 
     static func mimeType(for url: URL) -> String {
@@ -195,85 +317,108 @@ final class UploadStore: ObservableObject {
         return "application/octet-stream"
     }
 
-    // MARK: Checkpoint (resume antar peluncuran)
+    // MARK: Persistence (resume antar peluncuran)
 
-    private var checkpointURL: URL {
+    private var queueURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("mjrcloudflow-checkpoint.json")
+        return dir.appendingPathComponent("mjrcloudflow-queue.json")
     }
 
-    private func saveCheckpoint() {
-        guard let selected, let sessionURI else { return }
-        let cp = Checkpoint(
-            fileName: selected.name, totalBytes: selected.size, uploadedBytes: uploadedBytes,
-            sessionURI: sessionURI.absoluteString, segmentCount: segmentCount,
-            driveName: driveName, folderID: folderID,
-            bookmarkData: selected.bookmarkData, mimeType: selected.mimeType)
-        do {
-            let data = try JSONEncoder().encode(cp)
-            try data.write(to: checkpointURL, options: .atomic)
-        } catch {
-            log("Checkpoint gagal disimpan: \(error.localizedDescription)")
+    private func persistQueue() {
+        let persisted = PersistedQueue(items: queue, rootBookmarkData: rootBookmarkData,
+                                       rootName: rootName, folderIDs: folderIDs, folderID: folderID)
+        if let data = try? JSONEncoder().encode(persisted) {
+            try? data.write(to: queueURL, options: .atomic)
         }
     }
 
-    private func deleteCheckpointFile() {
-        try? FileManager.default.removeItem(at: checkpointURL)
-    }
-
-    private func restoreCheckpoint() {
-        guard let data = try? Data(contentsOf: checkpointURL),
-              let cp = try? JSONDecoder().decode(Checkpoint.self, from: data),
-              cp.uploadedBytes > 0, cp.uploadedBytes < cp.totalBytes
+    private func restoreQueue() {
+        guard let data = try? Data(contentsOf: queueURL),
+              let persisted = try? JSONDecoder().decode(PersistedQueue.self, from: data),
+              !persisted.items.isEmpty
         else { return }
-        selected = SelectedFile(name: cp.fileName, size: cp.totalBytes, mimeType: cp.mimeType, bookmarkData: cp.bookmarkData)
-        driveName = cp.driveName
-        folderID = cp.folderID
-        segmentCount = cp.segmentCount
-        uploadedBytes = cp.uploadedBytes
-        sessionURI = URL(string: cp.sessionURI)
-        state = .paused
-        log("Checkpoint ditemukan: \(cp.fileName) sudah \(ByteCountFormatter.string(fromByteCount: cp.uploadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: cp.totalBytes, countStyle: .file)). Tekan Lanjutkan.")
+        queue = persisted.items.map { item in
+            var item = item
+            if item.state == .uploading { item.state = .queued }
+            return item
+        }
+        rootBookmarkData = persisted.rootBookmarkData
+        rootName = persisted.rootName
+        folderIDs = persisted.folderIDs
+        folderID = persisted.folderID
+        queueTitle = rootName.map { "\($0) · \(queue.count) file" } ?? (queue.count == 1 ? queue[0].name : "\(queue.count) file")
+        if queue.contains(where: { $0.state != .done }) {
+            state = .paused
+            log("Antrean ditemukan: \(queueTitle ?? "") · \(doneCount)/\(queue.count) selesai. Tekan Lanjutkan.")
+        }
     }
 
     // MARK: Control
 
     func startUpload() {
         guard uploadTask == nil, state != .uploading else { return }
-        guard selected != nil else { log("Pilih file dulu."); return }
+        guard !queue.isEmpty || rootName != nil else { log("Pilih file atau folder dulu."); return }
         state = .uploading
         startedAt = Date()
         liveActivityID = UUID()
+        lastSpeedSample = (Date(), uploadedBytes)
         beginBackgroundGrace()
         updateIdleTimer()
-        uploadTask = Task { await runUpload() }
+        uploadTask = Task { await runQueue() }
     }
 
     func pauseUpload() {
         uploadTask?.cancel()
         uploadTask = nil
         if state == .uploading { state = .paused }
-        saveCheckpoint()
+        for index in queue.indices where queue[index].state == .uploading {
+            queue[index].state = .queued
+        }
+        persistQueue()
         endLiveActivity(finalText: "Jeda")
         updateIdleTimer()
         endBackgroundGrace()
-        log("Dijeda di \(ByteCountFormatter.string(fromByteCount: uploadedBytes, countStyle: .file)). Sesi tersimpan, bisa dilanjutkan.")
+        log("Dijeda di \(ByteCountFormatter.string(fromByteCount: uploadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)). Sesi tersimpan.")
     }
 
     func cancelUpload() {
         uploadTask?.cancel()
         uploadTask = nil
-        sessionURI = nil
-        uploadedBytes = 0
+        queue = []
+        queueTitle = nil
+        rootBookmarkData = nil
+        rootName = nil
+        folderIDs = [:]
         speedBytesPerSec = 0
         completedFile = nil
         state = .idle
-        deleteCheckpointFile()
+        try? FileManager.default.removeItem(at: queueURL)
         endLiveActivity(finalText: "Dibatalkan")
         updateIdleTimer()
         endBackgroundGrace()
-        log("Upload dibatalkan. Sesi dihapus — mulai dari awal kalau di-upload lagi.")
+        log("Antrean dibatalkan dan dihapus.")
+    }
+
+    func retryItem(id: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        queue[index].state = .queued
+        queue[index].lastError = nil
+        queue[index].retryCount += 1
+        persistQueue()
+        log("Retry: \(queue[index].relativePath.isEmpty ? queue[index].name : queue[index].relativePath)")
+        if state != .uploading { startUpload() }
+    }
+
+    func retryFailed() {
+        for index in queue.indices where queue[index].state == .failed {
+            queue[index].state = .queued
+            queue[index].lastError = nil
+            queue[index].retryCount += 1
+        }
+        persistQueue()
+        log("Retry semua file gagal (\(failedCount) tersisa gagal).")
+        if state != .uploading { startUpload() }
     }
 
     private func updateIdleTimer() {
@@ -306,147 +451,355 @@ final class UploadStore: ObservableObject {
         }
     }
 
-    // MARK: Upload loop
+    // MARK: Queue runner (file berbeda paralel, chunk per file sequential)
 
-    private func runUpload() async {
+    private func runQueue() async {
         defer {
             uploadTask = nil
             updateIdleTimer()
             endBackgroundGrace()
         }
         do {
-            guard let selected else { throw UploadError.noFile }
-            guard selected.size > 0 else { throw UploadError.emptyFile }
-            let token = try await auth.validAccessToken()
-            let source = try resolveSource(selected)
-            let accessing = source.startAccessingSecurityScopedResource()
-            accessingURL = accessing ? source : nil
-            defer {
-                if let url = accessingURL { url.stopAccessingSecurityScopedResource() }
-                accessingURL = nil
+            var token = try await auth.validAccessToken()
+            // Akses folder akar selama antrean jalan.
+            var rootURL: URL?
+            var rootAccessing = false
+            if let rootBookmarkData {
+                var stale = false
+                rootURL = try URL(resolvingBookmarkData: rootBookmarkData, options: .withoutUI,
+                                  relativeTo: nil, bookmarkDataIsStale: &stale)
+                if stale { throw UploadError.bookmarkStale }
+                rootAccessing = rootURL?.startAccessingSecurityScopedResource() ?? false
             }
+            defer { if rootAccessing { rootURL?.stopAccessingSecurityScopedResource() } }
 
-            if sessionURI == nil {
-                log("Membuka sesi resumable Drive…")
-                sessionURI = try await startSession(token: token, selected: selected)
-                saveCheckpoint()
-                log("Sesi dibuka. Chunk perantara kelipatan 256 KB, berurutan.")
-            } else {
-                log("Melanjutkan sesi — menanyakan byte yang sudah diterima server…")
-                let confirmed = try await queryStatus(token: token, total: selected.size)
-                if let confirmed {
-                    uploadedBytes = confirmed
-                    saveCheckpoint()
-                    log("Server sudah menerima \(ByteCountFormatter.string(fromByteCount: confirmed, countStyle: .file)).")
+            // Struktur folder di Drive dibuat dulu (termasuk folder kosong).
+            if let rootName {
+                let baseParent = folderID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rootID = try await ensureDriveFolder(name: rootName,
+                                                         parentID: baseParent.isEmpty ? nil : baseParent,
+                                                         token: &token)
+                folderIDs[""] = rootID
+                for rel in folderIDs.keys.filter({ !$0.isEmpty }).sorted() {
+                    _ = try await driveFolderID(forRelativeDir: rel, token: &token)
                 }
+                persistQueue()
+                log("Struktur folder siap di Drive: \(rootName)")
             }
 
             startLiveActivity()
-            var stall = 0
-            var currentToken = token
-            while uploadedBytes < selected.size {
-                try Task.checkCancellation()
-                let start = uploadedBytes
-                var length = min(chunkSize, selected.size - start)
-                if start + length < selected.size {
-                    length = (length / 262_144) * 262_144
-                    if length <= 0 { length = 262_144 }
-                }
-                let end = start + length - 1
-                let segNo = currentSegmentIndex + 1
-                log("Segmen \(segNo)/\(segmentCount): byte \(start)–\(end)")
-                let sliceStart = Date()
-                let slice = try await makeSliceFile(source: source, offset: start, length: length, index: segNo)
-                defer { try? FileManager.default.removeItem(at: slice) }
-                let result = try await putChunkWithRetry(sessionURI: sessionURI!, slice: slice, start: start, end: end, total: selected.size, token: &currentToken)
-                try? FileManager.default.removeItem(at: slice)
-                if let file = result.file {
-                    uploadedBytes = selected.size
-                    completedFile = file
-                    break
-                }
-                if let confirmedEnd = result.rangeEnd {
-                    let confirmed = confirmedEnd + 1
-                    if confirmed > uploadedBytes {
-                        let dt = max(0.001, Date().timeIntervalSince(sliceStart))
-                        let instant = Double(confirmed - uploadedBytes) / dt
-                        speedBytesPerSec = speedBytesPerSec > 0 ? speedBytesPerSec * 0.7 + instant * 0.3 : instant
-                        uploadedBytes = confirmed
-                        stall = 0
-                    } else {
-                        stall += 1
+            await withTaskGroup(of: Void.self) { group in
+                var running = 0
+                var nextIndex = 0
+                func launchNext() {
+                    while running < maxConcurrentFiles {
+                        guard let index = queue.indices.first(where: { queue[$0].state == .queued }) else { return }
+                        queue[index].state = .uploading
+                        let itemID = queue[index].id
+                        running += 1
+                        nextIndex += 1
+                        group.addTask { [weak self] in
+                            await self?.uploadItem(id: itemID, rootURL: rootURL)
+                        }
                     }
-                } else {
-                    stall += 1
                 }
-                if let startedAt { elapsedSeconds = Int(Date().timeIntervalSince(startedAt)) }
-                saveCheckpoint()
-                updateLiveActivity()
-                if stall > 5 { throw UploadError.stalled }
+                launchNext()
+                while await group.next() != nil {
+                    running -= 1
+                    if Task.isCancelled { group.cancelAll(); break }
+                    launchNext()
+                }
             }
+            try Task.checkCancellation()
 
-            state = .done
-            deleteCheckpointFile()
-            endLiveActivity(finalText: "Selesai")
-            log("SELESAI: \(driveName) (\(ByteCountFormatter.string(fromByteCount: selected.size, countStyle: .file)))")
-            if let file = completedFile {
-                log("Drive file ID: \(file.id)")
+            persistQueue()
+            if hasFailed {
+                state = .failed("\(failedCount) file gagal — tekan Retry.")
+                endLiveActivity(finalText: "Ada file gagal")
+                log("SELESAI DENGAN GAGAL: \(doneCount)/\(queue.count) berhasil, \(failedCount) gagal. Retry per file atau Retry Semua.")
+            } else {
+                state = .done
+                try? FileManager.default.removeItem(at: queueURL)
+                endLiveActivity(finalText: "Selesai")
+                log("SELESAI: \(queueTitle ?? "") · \(doneCount) file · \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))")
             }
         } catch is CancellationError {
-            // Batal: state sudah .idle (cancelUpload) -> jangan simpan
-            // checkpoint lagi. Jeda: state .paused -> simpan.
             if state == .uploading { state = .paused }
-            if state == .paused { saveCheckpoint() }
+            for index in queue.indices where queue[index].state == .uploading {
+                queue[index].state = .queued
+            }
+            persistQueue()
             endLiveActivity(finalText: "Jeda")
             log("Upload dijeda.")
         } catch {
             state = .failed(error.localizedDescription)
+            persistQueue()
             endLiveActivity(finalText: "Gagal")
             log("GAGAL: \(error.localizedDescription)")
         }
     }
 
-    private func resolveSource(_ selected: SelectedFile) throws -> URL {
-        var stale = false
-        let url = try URL(resolvingBookmarkData: selected.bookmarkData, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
-        if stale { throw UploadError.bookmarkStale }
-        return url
+    private func uploadItem(id: UUID, rootURL: URL?) async {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        do {
+            var token = try await auth.validAccessToken()
+            let item = queue[index]
+            let source = try resolveSource(item: item, rootURL: rootURL)
+            let accessing = item.bookmarkData != nil ? source.startAccessingSecurityScopedResource() : false
+            defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+
+            // Folder tujuan di Drive.
+            var parentID: String?
+            if rootName != nil {
+                let dir = (item.relativePath as NSString).deletingLastPathComponent
+                parentID = try await driveFolderID(forRelativeDir: dir, token: &token)
+            } else {
+                let folder = folderID.trimmingCharacters(in: .whitespacesAndNewlines)
+                parentID = folder.isEmpty ? nil : folder
+            }
+
+            // File 0 byte: buat metadata saja.
+            if item.size == 0 {
+                let file = try await createEmptyFile(item: item, parentID: parentID, token: &token)
+                markDone(id: id, file: file)
+                return
+            }
+
+            var sessionURI = item.sessionURI.flatMap(URL.init(string:))
+            var confirmed = item.uploadedBytes
+            if let existing = sessionURI {
+                log("Melanjutkan \(item.name) — probe byte terkonfirmasi…")
+                do {
+                    let probed = try await queryStatus(sessionURI: existing, token: token, total: item.size)
+                    if let probed {
+                        confirmed = probed
+                        if probed >= item.size {
+                            markDone(id: id, file: completedFile)
+                            return
+                        }
+                    }
+                } catch UploadError.sessionExpired {
+                    log("Sesi \(item.name) kedaluwarsa — buka sesi baru.")
+                    sessionURI = nil
+                    confirmed = 0
+                }
+            }
+            if sessionURI == nil {
+                sessionURI = try await startSession(token: token, item: item, parentID: parentID)
+                confirmed = 0
+            }
+            updateItem(id: id) {
+                $0.sessionURI = sessionURI?.absoluteString
+                $0.uploadedBytes = confirmed
+            }
+            persistQueue()
+
+            let chunk = Self.chunkSize(forFileSize: item.size, segments: segmentCount)
+            var stall = 0
+            while confirmed < item.size {
+                try Task.checkCancellation()
+                var length = min(chunk, item.size - confirmed)
+                if confirmed + length < item.size {
+                    length = (length / 262_144) * 262_144
+                    if length <= 0 { length = 262_144 }
+                }
+                let end = confirmed + length - 1
+                let slice = try await makeSliceFile(source: source, offset: confirmed, length: length, tag: "\(id.uuidString)-\(confirmed)")
+                let result: ChunkResult
+                do {
+                    result = try await putChunkWithRetry(sessionURI: sessionURI!, slice: slice,
+                                                         start: confirmed, end: end, total: item.size, token: &token)
+                } catch {
+                    try? FileManager.default.removeItem(at: slice)
+                    throw error
+                }
+                try? FileManager.default.removeItem(at: slice)
+                if let file = result.file {
+                    markDone(id: id, file: file)
+                    return
+                }
+                if let rangeEnd = result.rangeEnd, rangeEnd + 1 > confirmed {
+                    confirmed = rangeEnd + 1
+                    stall = 0
+                } else {
+                    stall += 1
+                }
+                updateItem(id: id) { $0.uploadedBytes = confirmed }
+                sampleSpeed()
+                persistQueue()
+                updateLiveActivity()
+                if stall > 5 { throw UploadError.stalled }
+            }
+            markDone(id: id, file: completedFile)
+        } catch is CancellationError {
+            updateItem(id: id) { if $0.state == .uploading { $0.state = .queued } }
+            persistQueue()
+        } catch {
+            updateItem(id: id) {
+                $0.state = .failed
+                $0.lastError = error.localizedDescription
+            }
+            persistQueue()
+            log("GAGAL \(queue.first(where: { $0.id == id })?.name ?? ""): \(error.localizedDescription)")
+        }
     }
 
-    // MARK: Drive API
+    private func updateItem(id: UUID, _ mutate: (inout QueueItem) -> Void) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&queue[index])
+    }
 
-    private func startSession(token: String, selected: SelectedFile) async throws -> URL {
+    private func markDone(id: UUID, file: DriveFileInfo?) {
+        updateItem(id: id) {
+            $0.state = .done
+            $0.uploadedBytes = $0.size
+            $0.sessionURI = nil
+            $0.lastError = nil
+            if let file { $0.driveFileID = file.id }
+        }
+        if let file { completedFile = file }
+        sampleSpeed()
+        persistQueue()
+        updateLiveActivity()
+        if let item = queue.first(where: { $0.id == id }) {
+            log("Selesai: \(item.relativePath.isEmpty ? item.name : item.relativePath)")
+        }
+    }
+
+    private func sampleSpeed() {
+        let now = Date()
+        if let last = lastSpeedSample {
+            let dt = now.timeIntervalSince(last.date)
+            if dt >= 1 {
+                let instant = Double(max(0, uploadedBytes - last.bytes)) / dt
+                speedBytesPerSec = speedBytesPerSec > 0 ? speedBytesPerSec * 0.7 + instant * 0.3 : instant
+                lastSpeedSample = (now, uploadedBytes)
+            }
+        } else {
+            lastSpeedSample = (now, uploadedBytes)
+        }
+        if let startedAt { elapsedSeconds = Int(now.timeIntervalSince(startedAt)) }
+    }
+
+    private func resolveSource(item: QueueItem, rootURL: URL?) throws -> URL {
+        if let bookmark = item.bookmarkData {
+            var stale = false
+            let url = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+            if stale { throw UploadError.bookmarkStale }
+            return url
+        }
+        guard let rootURL else { throw UploadError.bookmarkStale }
+        return rootURL.appendingPathComponent(item.relativePath)
+    }
+
+    // MARK: Drive folders
+
+    private func driveFolderID(forRelativeDir dir: String, token: inout String) async throws -> String {
+        if let cached = folderIDs[dir], !cached.isEmpty { return cached }
+        let parentDir = (dir as NSString).deletingLastPathComponent
+        let parentID: String?
+        if dir.isEmpty {
+            parentID = nil
+        } else if parentDir.isEmpty {
+            parentID = folderIDs[""]
+        } else {
+            parentID = try await driveFolderID(forRelativeDir: parentDir, token: &token)
+        }
+        let name = dir.isEmpty ? (rootName ?? "Folder") : (dir as NSString).lastPathComponent
+        let id = try await ensureDriveFolder(name: name, parentID: parentID, token: &token)
+        folderIDs[dir] = id
+        persistQueue()
+        return id
+    }
+
+    private func ensureDriveFolder(name: String, parentID: String?, token: inout String) async throws -> String {
+        // Cek dulu (scope drive.file hanya melihat buatan app ini).
+        let escaped = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        var query = "name = '\(escaped)' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        if let parentID { query += " and '\(parentID)' in parents" }
+        var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "fields", value: "files(id,name)"),
+            URLQueryItem(name: "spaces", value: "drive"),
+        ]
+        var req = URLRequest(url: comps.url!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await Self.session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+            token = try await auth.validAccessToken(forceRefresh: true)
+            return try await ensureDriveFolder(name: name, parentID: parentID, token: &token)
+        }
+        struct ListResponse: Decodable { var files: [DriveFileInfo]? }
+        if let list = try? JSONDecoder().decode(ListResponse.self, from: data),
+           let existing = list.files?.first {
+            return existing.id
+        }
+        var create = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files?fields=id,name")!)
+        create.httpMethod = "POST"
+        create.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        create.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        var metadata: [String: Any] = ["name": name, "mimeType": "application/vnd.google-apps.folder"]
+        if let parentID { metadata["parents"] = [parentID] }
+        create.httpBody = try JSONSerialization.data(withJSONObject: metadata)
+        let (createData, createResp) = try await Self.session.data(for: create)
+        guard let http = createResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let file = try? JSONDecoder().decode(DriveFileInfo.self, from: createData)
+        else {
+            throw UploadError.http((createResp as? HTTPURLResponse)?.statusCode ?? 0,
+                                   "Folder Drive gagal dibuat: \(name)")
+        }
+        return file.id
+    }
+
+    private func createEmptyFile(item: QueueItem, parentID: String?, token: inout String) async throws -> DriveFileInfo {
+        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files?fields=id,name")!)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        var metadata: [String: Any] = ["name": item.name, "mimeType": item.mimeType]
+        if let parentID { metadata["parents"] = [parentID] }
+        req.httpBody = try JSONSerialization.data(withJSONObject: metadata)
+        let (data, resp) = try await Self.session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let file = try? JSONDecoder().decode(DriveFileInfo.self, from: data)
+        else {
+            throw UploadError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "File kosong gagal dibuat: \(item.name)")
+        }
+        return file
+    }
+
+    // MARK: Drive upload API
+
+    private func startSession(token: String, item: QueueItem, parentID: String?) async throws -> URL {
         var req = URLRequest(url: URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")!)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        req.setValue(selected.mimeType, forHTTPHeaderField: "X-Upload-Content-Type")
-        req.setValue("\(selected.size)", forHTTPHeaderField: "X-Upload-Content-Length")
-        var metadata: [String: Any] = ["name": driveName.isEmpty ? selected.name : driveName, "mimeType": selected.mimeType]
-        let folder = folderID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !folder.isEmpty { metadata["parents"] = [folder] }
+        req.setValue(item.mimeType, forHTTPHeaderField: "X-Upload-Content-Type")
+        req.setValue("\(item.size)", forHTTPHeaderField: "X-Upload-Content-Length")
+        let name = (queue.count == 1 && rootName == nil && !driveName.isEmpty) ? driveName : item.name
+        var metadata: [String: Any] = ["name": name, "mimeType": item.mimeType]
+        if let parentID { metadata["parents"] = [parentID] }
         req.httpBody = try JSONSerialization.data(withJSONObject: metadata)
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (_, resp) = try await Self.session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let location = http.value(forHTTPHeaderField: "Location"),
               let uri = URL(string: location)
         else {
-            throw UploadError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Sesi resumable tidak dibuka.")
+            throw UploadError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Sesi resumable tidak dibuka untuk \(item.name).")
         }
         return uri
     }
 
-    /// Tanya server: berapa byte yang sudah diterima? 308 + Range, atau
-    /// 200/201 kalau ternyata sudah selesai. 404 = sesi kedaluwarsa.
-    private func queryStatus(token: String, total: Int64) async throws -> Int64? {
-        guard let sessionURI else { return nil }
+    private func queryStatus(sessionURI: URL, token: String, total: Int64) async throws -> Int64? {
         var req = URLRequest(url: sessionURI)
         req.httpMethod = "PUT"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("bytes */\(total)", forHTTPHeaderField: "Content-Range")
         req.setValue("0", forHTTPHeaderField: "Content-Length")
         req.httpBody = Data()
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { return nil }
         if (200..<300).contains(http.statusCode) {
             if let file = try? JSONDecoder().decode(DriveFileInfo.self, from: data) {
@@ -454,7 +807,7 @@ final class UploadStore: ObservableObject {
             }
             return total
         }
-        if http.statusCode == 404 { throw UploadError.sessionExpired }
+        if http.statusCode == 404 || http.statusCode == 410 { throw UploadError.sessionExpired }
         if http.statusCode == 308, let range = http.value(forHTTPHeaderField: "Range") {
             return Self.rangeEnd(from: range).map { $0 + 1 }
         }
@@ -469,18 +822,20 @@ final class UploadStore: ObservableObject {
     private func putChunkWithRetry(sessionURI: URL, slice: URL, start: Int64, end: Int64, total: Int64, token: inout String) async throws -> ChunkResult {
         var lastError: Error?
         var refreshed = false
-        for attempt in 0..<5 {
+        for attempt in 0..<7 {
             try Task.checkCancellation()
             if attempt > 0 {
-                let delay = UInt64(min(8, 1 << (attempt - 1))) * 1_000_000_000
-                try await Task.sleep(nanoseconds: delay)
+                // Exponential backoff + jitter, cap 60 detik (Gemini).
+                let base = min(60.0, pow(2.0, Double(attempt - 1)))
+                let delay = Double.random(in: 0...base)
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
             var req = URLRequest(url: sessionURI)
             req.httpMethod = "PUT"
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("bytes \(start)-\(end)/\(total)", forHTTPHeaderField: "Content-Range")
             do {
-                let (data, resp) = try await URLSession.shared.upload(for: req, fromFile: slice)
+                let (data, resp) = try await Self.session.upload(for: req, fromFile: slice)
                 guard let http = resp as? HTTPURLResponse else { throw UploadError.http(0, "Tidak ada respons") }
                 switch http.statusCode {
                 case 200, 201:
@@ -493,7 +848,8 @@ final class UploadStore: ObservableObject {
                     refreshed = true
                     token = try await auth.validAccessToken(forceRefresh: true)
                     lastError = UploadError.http(401, "Token diperbarui, chunk diulang.")
-                case 429, 500, 502, 503, 504:
+                case 403, 408, 429, 500, 502, 503, 504:
+                    // 403 di sini umumnya rateLimitExceeded — retry backoff.
                     lastError = UploadError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
                 default:
                     throw UploadError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -506,11 +862,10 @@ final class UploadStore: ObservableObject {
                 lastError = error
             }
         }
-        throw lastError ?? UploadError.http(0, "Chunk gagal setelah 5 percobaan.")
+        throw lastError ?? UploadError.http(0, "Chunk gagal setelah 7 percobaan.")
     }
 
     private static func rangeEnd(from header: String) -> Int64? {
-        // "bytes=0-524287" -> 524287
         let parts = header.split(separator: "-")
         guard parts.count == 2, let end = Int64(parts[1].trimmingCharacters(in: .whitespaces)) else { return nil }
         return end
@@ -518,9 +873,9 @@ final class UploadStore: ObservableObject {
 
     // MARK: Slice file (tanpa memuat chunk ke memori)
 
-    private func makeSliceFile(source: URL, offset: Int64, length: Int64, index: Int) async throws -> URL {
+    private func makeSliceFile(source: URL, offset: Int64, length: Int64, tag: String) async throws -> URL {
         try await Task.detached(priority: .userInitiated) { () throws -> URL in
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("cf-slice-\(index).bin")
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("cf-slice-\(tag).bin")
             try? FileManager.default.removeItem(at: dest)
             FileManager.default.createFile(atPath: dest.path, contents: nil)
             let reader = try FileHandle(forReadingFrom: source)
@@ -541,30 +896,29 @@ final class UploadStore: ObservableObject {
 
     // MARK: Live Activity
 
+    private var liveTitle: String { queueTitle ?? driveName }
+
     private func startLiveActivity() {
-        guard liveActivityEnabled, let selected else { return }
+        guard liveActivityEnabled, !queue.isEmpty else { return }
         UploadLiveActivityCenter.shared.start(
-            id: liveActivityID ?? UUID(),
-            fileName: driveName.isEmpty ? selected.name : driveName,
-            uploaded: uploadedBytes, total: selected.size,
+            id: liveActivityID ?? UUID(), fileName: liveTitle,
+            uploaded: uploadedBytes, total: totalBytes,
             segmentIndex: currentSegmentIndex, segmentCount: segmentCount,
             speed: speedBytesPerSec, stateText: "Mengunggah")
     }
 
     private func updateLiveActivity() {
-        guard liveActivityEnabled, let selected else { return }
+        guard liveActivityEnabled, !queue.isEmpty else { return }
         UploadLiveActivityCenter.shared.update(
-            fileName: driveName.isEmpty ? selected.name : driveName,
-            uploaded: uploadedBytes, total: selected.size,
+            fileName: liveTitle, uploaded: uploadedBytes, total: totalBytes,
             segmentIndex: currentSegmentIndex, segmentCount: segmentCount,
             speed: speedBytesPerSec, stateText: "Mengunggah")
     }
 
     private func endLiveActivity(finalText: String) {
-        guard let selected else { return }
+        guard !queue.isEmpty else { return }
         UploadLiveActivityCenter.shared.end(
-            fileName: driveName.isEmpty ? selected.name : driveName,
-            uploaded: uploadedBytes, total: selected.size,
+            fileName: liveTitle, uploaded: uploadedBytes, total: totalBytes,
             segmentIndex: currentSegmentIndex, segmentCount: segmentCount,
             speed: speedBytesPerSec, stateText: finalText)
     }
