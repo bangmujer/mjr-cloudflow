@@ -74,7 +74,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("v1.1.3")
+            Text("v1.1.4")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()

@@ -115,7 +115,7 @@ final class DriveAuth: ObservableObject {
 
     init() {
         let stored = UserDefaults.standard.string(forKey: "mjrcloudflow.clientID") ?? ""
-        self.clientID = stored.isEmpty ? DriveAuth.defaultClientID : stored
+        self.clientID = (stored.isEmpty || stored == DriveAuth.brokenClientID) ? DriveAuth.defaultClientID : stored
         self.isSignedIn = KeychainHelper.get(accessAccount) != nil
             || KeychainHelper.get(refreshAccount) != nil
         if let raw = UserDefaults.standard.string(forKey: "mjrcloudflow.tokenExpiry") {
@@ -150,7 +150,11 @@ final class DriveAuth: ObservableObject {
         guard !clientID.isEmpty else { throw DriveAuthError.noClientID }
         let verifier = Self.randomVerifier()
         let challenge = Self.codeChallenge(for: verifier)
-        let redirect = "com.bangmujer.mjrcloudflow:/oauth2redirect"
+        // Skema redirect standar client iOS Google: reversed Client ID
+        // (dikonfirmasi Gemini + kolom "iOS URL scheme" di Console).
+        let prefix = clientID.replacingOccurrences(of: ".apps.googleusercontent.com", with: "")
+        let scheme = "com.googleusercontent.apps.\(prefix)"
+        let redirect = "\(scheme):/oauth2redirect"
         var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
         comps.queryItems = [
             URLQueryItem(name: "client_id", value: clientID),
@@ -163,14 +167,14 @@ final class DriveAuth: ObservableObject {
             URLQueryItem(name: "prompt", value: "select_account consent"),
         ]
         guard let authURL = comps.url else { throw DriveAuthError.noCode }
-        let code = try await Self.presentWebAuth(url: authURL)
+        let code = try await Self.presentWebAuth(url: authURL, scheme: scheme)
         try await exchangeCode(code, verifier: verifier, clientID: clientID, redirect: redirect)
     }
 
-    private static func presentWebAuth(url: URL) async throws -> String {
+    private static func presentWebAuth(url: URL, scheme: String) async throws -> String {
         let provider = AuthPresentationProvider()
         return try await withCheckedThrowingContinuation { cont in
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "com.bangmujer.mjrcloudflow") { callback, error in
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { callback, error in
                 if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
                     cont.resume(throwing: DriveAuthError.cancelled)
                     return
