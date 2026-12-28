@@ -488,26 +488,20 @@ final class UploadStore: ObservableObject {
             }
 
             startLiveActivity()
-            await withTaskGroup(of: Void.self) { group in
+            await withTaskGroup(of: Void.self) { @MainActor group in
                 var running = 0
-                var nextIndex = 0
-                func launchNext() {
-                    while running < maxConcurrentFiles {
-                        guard let index = queue.indices.first(where: { queue[$0].state == .queued }) else { return }
-                        queue[index].state = .uploading
-                        let itemID = queue[index].id
+                while true {
+                    while running < maxConcurrentFiles,
+                          let itemID = claimNextQueued() {
                         running += 1
-                        nextIndex += 1
                         group.addTask { [weak self] in
                             await self?.uploadItem(id: itemID, rootURL: rootURL)
                         }
                     }
-                }
-                launchNext()
-                while await group.next() != nil {
+                    if running == 0 { break }
+                    _ = await group.next()
                     running -= 1
                     if Task.isCancelled { group.cancelAll(); break }
-                    launchNext()
                 }
             }
             try Task.checkCancellation()
@@ -537,6 +531,15 @@ final class UploadStore: ObservableObject {
             endLiveActivity(finalText: "Gagal")
             log("GAGAL: \(error.localizedDescription)")
         }
+    }
+
+    /// Ambil satu item antrean berikutnya dan tandai uploading.
+    /// Method @MainActor terpisah — fungsi lokal di dalam closure
+    /// withTaskGroup kehilangan isolasi aktor (error compile run #10).
+    private func claimNextQueued() -> UUID? {
+        guard let index = queue.indices.first(where: { queue[$0].state == .queued }) else { return nil }
+        queue[index].state = .uploading
+        return queue[index].id
     }
 
     private func uploadItem(id: UUID, rootURL: URL?) async {
