@@ -100,7 +100,10 @@ final class DriveAuth: ObservableObject {
     /// Client ID iOS bawaan (project Google Cloud "MJR CloudFlow").
     /// Client ID iOS adalah identifier publik, bukan rahasia — aman
     /// ditanam. Bisa diganti di Pengaturan kalau pakai project sendiri.
-    static let defaultClientID = "917481254691-1b0fkn8e7h4q8n5v5a2h7ejk5j9s6c3u.apps.googleusercontent.com"
+    static let defaultClientID = "917481254691-rletvmkgkkrh7blru9ra3lore7pkogu6.apps.googleusercontent.com"
+    /// ID salah salin yang sempat tertanam di v1.1.1–v1.1.2
+    /// (Google membalas invalid_client). Kalau tersimpan, ganti.
+    private static let brokenClientID = "917481254691-1b0fkn8e7h4q8n5v5a2h7ejk5j9s6c3u.apps.googleusercontent.com"
 
     @Published var clientID: String {
         didSet { UserDefaults.standard.set(clientID, forKey: "mjrcloudflow.clientID") }
