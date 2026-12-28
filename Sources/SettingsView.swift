@@ -18,7 +18,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("Login Google (OAuth, disarankan)") {
-                    Text("Buat OAuth Client ID tipe iOS di Google Cloud Console → APIs & Services → Credentials. Redirect URI-nya adalah scheme app ini (com.bangmujer.mjrcloudflow). Scope: drive.file — hanya file yang dibuat app ini yang bisa diakses, sesuai izin Drive.")
+                    Text("Client ID bawaan sudah terisi (project Google Cloud \"MJR CloudFlow\") — tinggal tap Login dengan Google, masuk lewat web, selesai. Scope: drive.file — hanya file yang dibuat app ini yang bisa diakses, sesuai izin Drive. Kolom di bawah hanya perlu diganti kalau kamu pakai project Google Cloud sendiri.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     TextField("OAuth Client ID", text: $auth.clientID)

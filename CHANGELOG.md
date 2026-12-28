@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] — 2026-12-28
+
+- Login Google satu tap: OAuth Client ID iOS bawaan ditanam
+  (project Google Cloud "MJR CloudFlow", Drive API aktif, consent
+  External/Testing, scope `drive.file`). Client ID iOS adalah
+  identifier publik, bukan rahasia; tetap bisa diganti di Pengaturan.
+- Belum diuji di perangkat: login web + upload file kecil berikutnya.
+
 ## [1.1.0] — 2026-12-28
 
 - Shell 5 tab gaya review ChatGPT: Ringkasan, Transfer, Drive, File,

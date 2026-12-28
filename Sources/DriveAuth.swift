@@ -97,6 +97,11 @@ final class DriveAuth: ObservableObject {
     @Published var accountEmail: String?
     @Published var accountName: String?
 
+    /// Client ID iOS bawaan (project Google Cloud "MJR CloudFlow").
+    /// Client ID iOS adalah identifier publik, bukan rahasia — aman
+    /// ditanam. Bisa diganti di Pengaturan kalau pakai project sendiri.
+    static let defaultClientID = "917481254691-1b0fkn8e7h4q8n5v5a2h7ejk5j9s6c3u.apps.googleusercontent.com"
+
     @Published var clientID: String {
         didSet { UserDefaults.standard.set(clientID, forKey: "mjrcloudflow.clientID") }
     }
@@ -106,7 +111,8 @@ final class DriveAuth: ObservableObject {
     private var expiry: Date?
 
     init() {
-        self.clientID = UserDefaults.standard.string(forKey: "mjrcloudflow.clientID") ?? ""
+        let stored = UserDefaults.standard.string(forKey: "mjrcloudflow.clientID") ?? ""
+        self.clientID = stored.isEmpty ? DriveAuth.defaultClientID : stored
         self.isSignedIn = KeychainHelper.get(accessAccount) != nil
             || KeychainHelper.get(refreshAccount) != nil
         if let raw = UserDefaults.standard.string(forKey: "mjrcloudflow.tokenExpiry") {
