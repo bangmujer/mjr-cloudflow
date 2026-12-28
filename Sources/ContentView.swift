@@ -34,7 +34,9 @@ struct ContentView: View {
                 .tabItem { Label("Pengaturan", systemImage: "gearshape") }
                 .tag(4)
         }
-        .fileImporter(isPresented: $showPicker, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+        // .data = semua file (zip, ipa, mkv, ekstensi tak dikenal).
+        // .item membuat file abu-abu/tidak bisa dipilih di picker.
+        .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
                 if let url = urls.first { store.handlePicked(url: url) }
@@ -74,7 +76,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("v1.1.4")
+            Text("v1.1.5")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
